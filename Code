@@ -1,1 +1,218 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Thu Apr  2 15:16:24 2026
 
+@author: Kaichuang Yang
+"""
+
+# -*- coding: utf-8 -*-
+"""
+B型热电偶 GUI
+功能：
+1. 输入热电势（mV 或 μV）
+2. 自动换算对应温度（°C）
+3. 在 Type B 标准曲线上标出该点
+
+说明：
+- 基于 ITS-90 Type B 直接参考函数生成标准曲线
+- 再通过插值实现 E -> T
+- 参考端默认 0 °C
+- 不使用 plt.close()
+"""
+
+import numpy as np
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+
+# =========================================================
+# 1. Type B thermocouple direct reference function
+#    Input : T (°C)
+#    Output: E (μV)
+#    Valid : 0 to 1820 °C
+# =========================================================
+def type_b_emf_uV(T):
+    T = np.asarray(T, dtype=float)
+    E = np.full_like(T, np.nan, dtype=float)
+
+    # 0 to 630.615 °C
+    mask1 = (T >= 0.0) & (T <= 630.615)
+    if np.any(mask1):
+        c = [
+            0.0000000000e0,
+            -2.4650818346e-1,
+            5.9040421171e-3,
+            -1.3257931636e-6,
+            1.5668291901e-9,
+            -1.6944529240e-12,
+            6.2290347094e-16
+        ]
+        t = T[mask1]
+        E[mask1] = sum(c[i] * t**i for i in range(len(c)))
+
+    # 630.615 to 1820 °C
+    mask2 = (T > 630.615) & (T <= 1820.0)
+    if np.any(mask2):
+        c = [
+            -3.8938168621e3,
+            2.8571747470e1,
+            -8.4885104785e-2,
+            1.5785280164e-4,
+            -1.6835344864e-7,
+            1.1109794013e-10,
+            -4.4515431033e-14,
+            9.8975640821e-18,
+            -9.3791330289e-22
+        ]
+        t = T[mask2]
+        E[mask2] = sum(c[i] * t**i for i in range(len(c)))
+
+    return E
+
+
+# =========================================================
+# 2. Build standard curve for interpolation
+# =========================================================
+T_grid = np.linspace(0, 1820, 5000)
+E_grid_uV = type_b_emf_uV(T_grid)
+E_grid_mV = E_grid_uV / 1000.0
+
+
+def emf_to_temperature(value, unit="mV"):
+    """
+    输入热电势 -> 输出温度
+    unit: 'mV' or 'uV'
+    """
+    if unit == "mV":
+        emf_uV = float(value) * 1000.0
+    elif unit == "uV":
+        emf_uV = float(value)
+    else:
+        raise ValueError("unit must be 'mV' or 'uV'")
+
+    if emf_uV < np.nanmin(E_grid_uV) or emf_uV > np.nanmax(E_grid_uV):
+        raise ValueError(
+            f"输入超出B型热电偶标准曲线范围："
+            f"{np.nanmin(E_grid_mV):.6f} 到 {np.nanmax(E_grid_mV):.6f} mV"
+        )
+
+    # 标准曲线单调，可直接插值
+    T = np.interp(emf_uV, E_grid_uV, T_grid)
+    return T, emf_uV
+
+
+# =========================================================
+# 3. GUI
+# =========================================================
+class ThermocoupleApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("怀柔实验室SOEC团队热电偶 电势-温度换算")
+        self.root.geometry("980x700")
+
+        # ---------- Top control frame ----------
+        control = ttk.Frame(root, padding=12)
+        control.pack(side=tk.TOP, fill=tk.X)
+
+        ttk.Label(control, text="输入热电势:").grid(row=0, column=0, padx=6, pady=6, sticky="w")
+
+        self.entry_emf = ttk.Entry(control, width=18)
+        self.entry_emf.grid(row=0, column=1, padx=6, pady=6, sticky="w")
+
+        self.unit_var = tk.StringVar(value="mV")
+        unit_box = ttk.Combobox(control, textvariable=self.unit_var, width=8, state="readonly")
+        unit_box["values"] = ("mV", "uV")
+        unit_box.grid(row=0, column=2, padx=6, pady=6, sticky="w")
+
+        ttk.Button(control, text="计算并作图", command=self.calculate).grid(row=0, column=3, padx=10, pady=6)
+        ttk.Button(control, text="清空", command=self.clear).grid(row=0, column=4, padx=6, pady=6)
+
+        self.result_var = tk.StringVar(value="温度结果：")
+        ttk.Label(control, textvariable=self.result_var, font=("Arial", 12)).grid(
+            row=1, column=0, columnspan=5, padx=6, pady=10, sticky="w"
+        )
+
+        note = (
+            "说明：标准曲线基于 B 型热电偶 ITS-90 参考函数，参考端默认为 0 °C。\n"
+            "建议输入已做冷端补偿后的等效热电势。\n"
+            "有问题请咨询代码开发人杨开创"
+        )
+        ttk.Label(control, text=note, foreground="gray").grid(
+            row=2, column=0, columnspan=5, padx=6, pady=6, sticky="w"
+        )
+
+        # ---------- Figure ----------
+        self.fig = Figure(figsize=(8, 5.8), dpi=100)
+        self.ax = self.fig.add_subplot(111)
+
+        self.canvas = FigureCanvasTkAgg(self.fig, master=root)
+        self.canvas.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        self.draw_base_curve()
+
+    def draw_base_curve(self):
+        self.ax.clear()
+        self.ax.plot(T_grid, E_grid_mV, linewidth=2.2, label="Type B standard curve")
+        self.ax.set_xlabel("Temperature (°C)")
+        self.ax.set_ylabel("EMF (mV)")
+        self.ax.set_title("Type B Thermocouple Standard Curve")
+        self.ax.legend(frameon=False)
+        self.ax.grid(True, alpha=0.3)
+        self.fig.tight_layout()
+        self.canvas.draw()
+
+    def calculate(self):
+        raw = self.entry_emf.get().strip()
+        unit = self.unit_var.get()
+
+        if raw == "":
+            messagebox.showwarning("提示", "先输入热电势。")
+            return
+
+        try:
+            T, emf_uV = emf_to_temperature(raw, unit=unit)
+            emf_mV = emf_uV / 1000.0
+
+            self.result_var.set(
+                f"温度结果：{T:.2f} °C    |    对应热电势：{emf_mV:.6f} mV ({emf_uV:.2f} μV)"
+            )
+
+            self.ax.clear()
+            self.ax.plot(T_grid, E_grid_mV, linewidth=2.2, label="Type B standard curve")
+            self.ax.scatter([T], [emf_mV], s=70, zorder=5, label="Your input point")
+            self.ax.axvline(T, linestyle="--", linewidth=1.2)
+            self.ax.axhline(emf_mV, linestyle="--", linewidth=1.2)
+
+            self.ax.annotate(
+                f"T = {T:.2f} °C\nE = {emf_mV:.6f} mV",
+                xy=(T, emf_mV),
+                xytext=(20, 20),
+                textcoords="offset points",
+                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="black", alpha=0.85),
+                arrowprops=dict(arrowstyle="->", lw=1.2)
+            )
+
+            self.ax.set_xlabel("Temperature (°C)")
+            self.ax.set_ylabel("EMF (mV)")
+            self.ax.set_title("Type B Thermocouple Standard Curve")
+            self.ax.legend(frameon=False)
+            self.ax.grid(True, alpha=0.3)
+            self.fig.tight_layout()
+            self.canvas.draw()
+
+        except Exception as e:
+            messagebox.showerror("输入错误", str(e))
+
+    def clear(self):
+        self.entry_emf.delete(0, tk.END)
+        self.result_var.set("温度结果：")
+        self.draw_base_curve()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = ThermocoupleApp(root)
+    root.mainloop()
